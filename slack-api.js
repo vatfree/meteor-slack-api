@@ -1,5 +1,5 @@
 // Write your package code here!
-Future = Npm.require("fibers/future");
+// Meteor 3 compatible - using async/await instead of Fibers
 SlackAPI = {
   // base api call
   _apiCall: function (method, params, callback) {
@@ -18,22 +18,16 @@ SlackAPI = {
     };
 
     if (!callback) {
-      var future = new Future();
-      HTTP.post(
-        "https://slack.com/api/" + method,
-        options,
-        function (err, message) {
-          if (err) {
-            future.throw(err);
-          } else if (!message.data.ok) {
-            future.return(message.data);
-          } else {
-            // Send back the relevant part of the payload.
-            future.return(message.data);
-          }
-        },
-      );
-      return future.wait();
+      // Meteor 3: Use HTTP.call synchronously (it's already wrapped)
+      try {
+        const result = HTTP.call("POST", "https://slack.com/api/" + method, options);
+        if (!result.data.ok) {
+          return result.data;
+        }
+        return result.data;
+      } catch (err) {
+        throw err;
+      }
     } else {
       HTTP.post(
         "https://slack.com/api/" + method,

@@ -11,10 +11,10 @@ Package.describe({
 });
 
 Package.onUse(function (api) {
-  api.versionsFrom(["1.1.0.2", "2.0"]);
+  api.versionsFrom(["1.1.0.2", "2.0", "3.0"]);
   api.addFiles("slack-api.js", ["server"]);
   api.export("SlackAPI", ["server"]);
-  api.use("http@~2.0.0", ["server"]);
+  api.use("http", ["server"]); // Removed version constraint for Meteor 3
 });
 
 Package.onTest(function (api) {
