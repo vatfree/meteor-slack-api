@@ -236,7 +236,7 @@ SlackAPI = {
       });
       return SlackAPI._apiCall("chat.postMessage", params, callback);
     },
-    update: function (token, ts, channel, text, callback) {
+    update: async function (token, ts, channel, text, callback) {
       var params = {
         token: token,
         ts: ts,
