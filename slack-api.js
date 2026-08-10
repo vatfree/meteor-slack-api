@@ -1,5 +1,6 @@
 // Write your package code here!
 Future = Npm.require("fibers/future");
+
 SlackAPI = {
   // base api call
   _apiCall: function (method, params, callback) {
@@ -9,13 +10,27 @@ SlackAPI = {
     var token = params.token;
     var bodyParams = _.omit(params, "token");
 
+    // Most Slack endpoints accept JSON, but a handful expect
+    // form-encoded bodies and explicitly complain if the charset isn't
+    // declared:
+    //   - files.* (files.getUploadURLExternal, files.completeUploadExternal)
+    //   - conversations.* (conversations.info, conversations.list, etc.)
+    // For form-encoded, pass via `params` so Meteor builds the
+    // URL-encoded body; for JSON, pass via `data` so it gets
+    // JSON-stringified.
+    var useForm = /^files\./.test(method) || /^conversations\./.test(method);
+    var contentType = useForm
+      ? "application/x-www-form-urlencoded; charset=utf-8"
+      : "application/json; charset=utf-8";
+
+    var bodyKey = useForm ? "params" : "data";
     var options = {
       headers: {
         Authorization: "Bearer " + token,
-        "Content-Type": "application/json",
+        "Content-Type": contentType,
       },
-      data: bodyParams,
     };
+    options[bodyKey] = bodyParams;
 
     if (!callback) {
       var future = new Future();
@@ -49,6 +64,48 @@ SlackAPI = {
           }
         },
       );
+    }
+  },
+
+  // POST raw bytes to a pre-signed upload URL. Slack returns these from
+  // files.getUploadURLExternal; the URL is already authorised, so we
+  // don't need the Bearer header for this step. Returns true on a 2xx
+  // response, or { ok: false, error } otherwise.
+  _uploadToSignedUrl: function (uploadUrl, content, callback) {
+    callback = typeof callback !== "undefined" ? callback : false;
+    var options = {
+      content: content,
+    };
+    if (!callback) {
+      var future = new Future();
+      HTTP.call("POST", uploadUrl, options, function (err, response) {
+        if (err) {
+          future.throw(err);
+        } else if (response.statusCode >= 200 && response.statusCode < 300) {
+          future.return({ ok: true });
+        } else {
+          future.return({
+            ok: false,
+            error: "upload_failed",
+            statusCode: response.statusCode,
+          });
+        }
+      });
+      return future.wait();
+    } else {
+      HTTP.call("POST", uploadUrl, options, function (err, response) {
+        if (err) {
+          return callback(err);
+        } else if (response.statusCode >= 200 && response.statusCode < 300) {
+          return callback(null, { ok: true });
+        } else {
+          return callback(null, {
+            ok: false,
+            error: "upload_failed",
+            statusCode: response.statusCode,
+          });
+        }
+      });
     }
   },
 
@@ -194,6 +251,27 @@ SlackAPI = {
     },
   },
 
+  // conversations (modern unified API for public channels, private
+  // channels, DMs, and MPIMs). Required for resolving channel IDs from
+  // names — files.completeUploadExternal only accepts channel IDs, not
+  // names.
+  conversations: {
+    info: function (token, channel, callback) {
+      var params = {
+        token: token,
+        channel: channel,
+      };
+      return SlackAPI._apiCall("conversations.info", params, callback);
+    },
+    list: function (token, types, callback) {
+      var params = {
+        token: token,
+      };
+      if (types) params.types = types;
+      return SlackAPI._apiCall("conversations.list", params, callback);
+    },
+  },
+
   // chat
   chat: {
     delete: function (token, ts, channel, callback) {
@@ -332,6 +410,112 @@ SlackAPI = {
         channels: channels,
       };
       return SlackAPI._apiCall("files.upload", params, callback);
+    },
+
+    // Step 1 of the modern two-step file upload flow. Returns
+    //   { ok: true, upload_url, file_id } on success.
+    // Slack docs: https://api.slack.com/methods/files.getUploadURLExternal
+    getUploadURLExternal: function (token, filename, length, callback) {
+      filename = typeof filename !== "undefined" ? filename : "";
+      length = typeof length !== "undefined" ? length : 0;
+      var params = {
+        token: token,
+        filename: filename,
+        length: length,
+      };
+      return SlackAPI._apiCall("files.getUploadURLExternal", params, callback);
+    },
+
+    // Step 2 of the modern two-step file upload flow. After step 1 has
+    // returned a file_id and you've POSTed the file bytes to upload_url,
+    // call this to make the file visible in the channel.
+    // `files` is an array of { id, title } objects.
+    // Slack docs: https://api.slack.com/methods/files.completeUploadExternal
+    completeUploadExternal: function (token, files, channelId, callback) {
+      channelId =
+        typeof channelId !== "undefined" && channelId !== ""
+          ? channelId
+          : undefined;
+      var params = {
+        token: token,
+        files: JSON.stringify(files || []),
+      };
+      if (channelId) params.channel_id = channelId;
+      return SlackAPI._apiCall(
+        "files.completeUploadExternal",
+        params,
+        callback,
+      );
+    },
+
+    // Convenience: do the whole two-step upload in one call. Returns the
+    // completeUploadExternal response (or an error-shaped object on
+    // failure of either step).
+    uploadExternal: function (
+      token,
+      content,
+      filename,
+      title,
+      channelId,
+      callback,
+    ) {
+      callback = typeof callback !== "undefined" ? callback : false;
+      // Synchronous pipeline: each step passes `false` as the inner
+      // callback so _apiCall/_uploadToSignedUrl return their Future result
+      // directly (no callback re-entry). That avoids the "Future resolved
+      // more than once" trap when a single outer callback is shared across
+      // multiple async hops.
+      var runSync = function () {
+        var length = Buffer.isBuffer(content)
+          ? content.length
+          : Buffer.byteLength(content, "utf8");
+        var step1 = SlackAPI.files.getUploadURLExternal(
+          token,
+          filename,
+          length,
+          false,
+        );
+        if (!step1 || !step1.ok) {
+          return step1 || {
+            ok: false,
+            error: "getUploadURLExternal_no_response",
+          };
+        }
+        var step2 = SlackAPI._uploadToSignedUrl(
+          step1.upload_url,
+          content,
+          false,
+        );
+        if (!step2 || !step2.ok) {
+          return (
+            step2 || { ok: false, error: "signed_url_upload_no_response" }
+          );
+        }
+        var files = [{ id: step1.file_id, title: title || filename }];
+        return SlackAPI.files.completeUploadExternal(
+          token,
+          files,
+          channelId,
+          false,
+        );
+      };
+      if (!callback) {
+        var future = new Future();
+        try {
+          future.return(runSync());
+        } catch (e) {
+          future.throw(e);
+        }
+        return future.wait();
+      } else {
+        // Async path — same pipeline but invoked inside a try/catch and
+        // funneled into the callback.
+        try {
+          callback(null, runSync());
+        } catch (e) {
+          callback(e);
+        }
+      }
     },
   },
 
